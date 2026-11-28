@@ -3,6 +3,9 @@ import { PNG } from "pngjs";
 import jsQR from "jsqr";
 import { PDFParse } from "pdf-parse";
 import {
+  obtenerNombreGiroPorId,
+  obtenerDatosGeoFiscal,
+  obtenerDatosGeoOperaciones,
   obtenerCatalogosRegistro,
   obtenerIdTamanoPorEtiqueta,
   verificarDuplicadosPaso1,
@@ -76,6 +79,63 @@ function normalizarTexto(texto = "") {
     .trim();
 }
 
+const ALCALDIAS_CDMX_BACK = new Set([
+  "ALVARO OBREGON",
+  "AZCAPOTZALCO",
+  "BENITO JUAREZ",
+  "COYOACAN",
+  "CUAJIMALPA DE MORELOS",
+  "CUAUHTEMOC",
+  "GUSTAVO A MADERO",
+  "IZTACALCO",
+  "IZTAPALAPA",
+  "LA MAGDALENA CONTRERAS",
+  "MIGUEL HIDALGO",
+  "MILPA ALTA",
+  "TLAHUAC",
+  "TLALPAN",
+  "VENUSTIANO CARRANZA",
+  "XOCHIMILCO",
+]);
+
+function validarCoherenciaEntidadMunicipio(nombreEntidad, nombreMunicipio) {
+  const ent = normalizarTexto(nombreEntidad);
+  const mun = normalizarTexto(nombreMunicipio);
+  if (!ent || !mun) return true;
+
+  const esCdmx = ent.includes("CIUDAD DE MEXICO") || ent.includes("CDMX");
+  const esEdomex = ent.includes("ESTADO DE MEXICO") || ent === "MEXICO";
+
+  if (esCdmx) return ALCALDIAS_CDMX_BACK.has(mun);
+  if (esEdomex) return !ALCALDIAS_CDMX_BACK.has(mun);
+  return true;
+}
+
+function validarRangoCpPorEntidad(cp, nombreEntidad) {
+  const cpNum = Number(cp);
+  const ent = normalizarTexto(nombreEntidad);
+  if (!ent || Number.isNaN(cpNum)) return { valido: true };
+
+  const esCdmx = ent.includes("CIUDAD DE MEXICO") || ent.includes("CDMX");
+  const esEdomex = ent.includes("ESTADO DE MEXICO") || ent === "MEXICO";
+
+  if (esCdmx && (cpNum < 1000 || cpNum > 16999)) {
+    return {
+      valido: false,
+      mensaje: `El Código Postal ${cp} no pertenece a la Ciudad de México (rango válido: 01000 a 16999).`,
+    };
+  }
+
+  if (esEdomex && (cpNum < 50000 || cpNum > 57999)) {
+    return {
+      valido: false,
+      mensaje: `El Código Postal ${cp} no pertenece al Estado de México (rango válido: 50000 a 57999).`,
+    };
+  }
+
+  return { valido: true };
+}
+
 async function leerPdfMemoria(fileObj) {
   if (!fileObj || !fileObj.buffer) {
     return {
@@ -97,10 +157,10 @@ async function leerPdfMemoria(fileObj) {
     const metadatos = JSON.stringify(info || {}).toLowerCase();
 
     const tieneEditorProhibido = EDITORES_PROHIBIDOS.some((ed) =>
-      metadatos.includes(ed)
+      metadatos.includes(ed),
     );
     const tieneGeneradorOficial = GENERADORES_OFICIALES.some((gen) =>
-      metadatos.includes(gen)
+      metadatos.includes(gen),
     );
 
     const tieneEstructuraCriptograficaSat =
@@ -126,7 +186,7 @@ async function leerQrDePdf(pdfBuffer) {
   if (!pdfBuffer) return null;
   const parser = new PDFParse({ data: pdfBuffer });
   try {
-    const capturas = await parser.getScreenshot({ scale: 3.5, first: 2 });
+    const capturas = await parser.getScreenshot({ scale: 2.0, first: 2 });
     for (const pagina of capturas?.pages || []) {
       if (!pagina?.data) continue;
       const png = PNG.sync.read(Buffer.from(pagina.data));
@@ -134,7 +194,7 @@ async function leerQrDePdf(pdfBuffer) {
         new Uint8ClampedArray(png.data),
         png.width,
         png.height,
-        { inversionAttempts: "attemptBoth" }
+        { inversionAttempts: "attemptBoth" },
       );
       if (codigo && codigo.data) {
         return codigo.data.trim();
@@ -164,17 +224,20 @@ function validarUrlQrSat(urlQr, tipoDocumento, rfcEsperado) {
 
     const d1 = url.searchParams.get("D1");
     const d3 = (url.searchParams.get("D3") || "").toUpperCase();
+    const rfcTarget = rfcEsperado.toUpperCase();
 
     if (tipoDocumento === "CSF" && d1 !== "10")
       return { valida: false, idDocumento: null };
     if (tipoDocumento === "32D" && (!d1 || d1 === "10"))
       return { valida: false, idDocumento: null };
 
-    const partesD3 = d3.split("_");
-    if (partesD3.length !== 2) return { valida: false, idDocumento: null };
+    const partesD3 = d3.split("_").filter(Boolean);
+    if (partesD3.length < 2 || !partesD3.includes(rfcTarget)) {
+      return { valida: false, idDocumento: null };
+    }
 
-    const [idDocumento, rfcQr] = partesD3;
-    if (rfcQr !== rfcEsperado.toUpperCase() || !idDocumento) {
+    const idDocumento = partesD3.find((p) => p !== rfcTarget);
+    if (!idDocumento) {
       return { valida: false, idDocumento: null };
     }
 
@@ -201,7 +264,7 @@ function verificarVigencia32D(textoCrudo = "") {
   };
   const norm = normalizarTexto(textoCrudo);
   const match = norm.match(
-    /(\d{1,2})\s+DE\s+(ENERO|FEBRERO|MARZO|ABRIL|MAYO|JUNIO|JULIO|AGOSTO|SEPTIEMBRE|OCTUBRE|NOVIEMBRE|DICIEMBRE)\s+DE\s+(20\d{2})/
+    /(\d{1,2})\s+DE\s+(ENERO|FEBRERO|MARZO|ABRIL|MAYO|JUNIO|JULIO|AGOSTO|SEPTIEMBRE|OCTUBRE|NOVIEMBRE|DICIEMBRE)\s+DE\s+(20\d{2})/,
   );
 
   if (!match) return { verificada: false, vigente: true };
@@ -243,19 +306,13 @@ function extraerNombreContribuyenteCsf(textoCrudo = "", tipoPersona = "MORAL") {
       const norm = normalizarTexto(lineas[i]);
       if (norm.startsWith("NOMBRE S")) {
         nombre =
-          lineas[i].split(":").slice(1).join(":").trim() ||
-          lineas[i + 1] ||
-          "";
+          lineas[i].split(":").slice(1).join(":").trim() || lineas[i + 1] || "";
       } else if (norm.startsWith("PRIMER APELLIDO")) {
         ap1 =
-          lineas[i].split(":").slice(1).join(":").trim() ||
-          lineas[i + 1] ||
-          "";
+          lineas[i].split(":").slice(1).join(":").trim() || lineas[i + 1] || "";
       } else if (norm.startsWith("SEGUNDO APELLIDO")) {
         ap2 =
-          lineas[i].split(":").slice(1).join(":").trim() ||
-          lineas[i + 1] ||
-          "";
+          lineas[i].split(":").slice(1).join(":").trim() || lineas[i + 1] || "";
       }
     }
     const completo = normalizarTexto(`${nombre} ${ap1} ${ap2}`);
@@ -322,7 +379,7 @@ async function consultarDenueInegi({ nombreComercial, cp, lat, lon }) {
 
 async function responderFalloPaso(
   res,
-  { rfc, curp, nombreComercial, paso, esRojo, mensaje }
+  { rfc, curp, nombreComercial, paso, esRojo, mensaje },
 ) {
   if (!rfc) {
     return res.status(esRojo ? 403 : 400).json({
@@ -398,7 +455,7 @@ export async function evaluarPasoMipyme(req, res) {
     if (rfcLimpio || curpLimpia) {
       const registroIntento = await obtenerIntentosRegistro(
         rfcLimpio,
-        curpLimpia
+        curpLimpia,
       );
       if (registroIntento?.bloqueado) {
         return res.status(403).json({
@@ -434,7 +491,9 @@ export async function evaluarPasoMipyme(req, res) {
       ) {
         return res
           .status(400)
-          .json({ error: "Completa todos los campos obligatorios del Paso 1." });
+          .json({
+            error: "Completa todos los campos obligatorios del Paso 1.",
+          });
       }
       const regexMoral = /^[A-ZÑ&]{3}\d{6}[A-Z0-9]{3}$/;
       const regexFisica = /^[A-ZÑ&]{4}\d{6}[A-Z0-9]{3}$/;
@@ -457,7 +516,7 @@ export async function evaluarPasoMipyme(req, res) {
       }
       const duplicados = await verificarDuplicadosPaso1(
         rfcLimpio,
-        nombreComercial
+        nombreComercial,
       );
       if (duplicados.existeRfc) {
         return responderFalloPaso(res, {
@@ -465,7 +524,8 @@ export async function evaluarPasoMipyme(req, res) {
           nombreComercial,
           paso: 1,
           esRojo: true,
-          mensaje: "Este RFC ya cuenta con una empresa registrada en WorkGuard.",
+          mensaje:
+            "Este RFC ya cuenta con una empresa registrada en WorkGuard.",
         });
       }
       if (duplicados.existeNombre) {
@@ -535,9 +595,13 @@ export async function evaluarPasoMipyme(req, res) {
         textoNormalizado.includes("CURP") &&
         textoNormalizado.includes("PRIMER APELLIDO");
       const esConstanciaMoral = textoNormalizado.includes(
-        "DENOMINACION RAZON SOCIAL"
+        "DENOMINACION RAZON SOCIAL",
       );
-      if (tipo_persona === "MORAL" && esConstanciaFisica && !esConstanciaMoral) {
+      if (
+        tipo_persona === "MORAL" &&
+        esConstanciaFisica &&
+        !esConstanciaMoral
+      ) {
         return responderFalloPaso(res, {
           rfc: rfcLimpio,
           nombreComercial,
@@ -561,7 +625,7 @@ export async function evaluarPasoMipyme(req, res) {
             "Seleccionaste Persona Física, pero la Constancia adjunta pertenece a una Persona Moral.",
         });
       }
-      const cpFiscalLimpio = String(cp_fiscal).trim();
+       const cpFiscalLimpio = String(cp_fiscal).trim();
       if (
         !/^\d{5}$/.test(cpFiscalLimpio) ||
         !textoNormalizado.includes(cpFiscalLimpio)
@@ -574,12 +638,15 @@ export async function evaluarPasoMipyme(req, res) {
           mensaje: `El Código Postal fiscal (${cpFiscalLimpio}) no coincide con el registrado en tu Constancia de Situación Fiscal.`,
         });
       }
+
+      const stopWordsCalle = new Set(["CALLE", "AVENIDA", "PROLONGACION", "PRIVADA", "CERRADA", "ANDADOR", "BOULEVARD", "CALZADA"]);
       const palabrasCalleFiscal = normalizarTexto(calle_fiscal)
         .split(" ")
-        .filter((w) => w.length >= 4);
+        .filter((w) => w.length >= 3 && !stopWordsCalle.has(w));
+
       if (
-        palabrasCalleFiscal.length > 0 &&
-        !palabrasCalleFiscal.some((w) => textoNormalizado.includes(w))
+        palabrasCalleFiscal.length === 0 ||
+        !palabrasCalleFiscal.every((w) => textoNormalizado.includes(w))
       ) {
         return responderFalloPaso(res, {
           rfc: rfcLimpio,
@@ -590,18 +657,82 @@ export async function evaluarPasoMipyme(req, res) {
             "La calle del domicilio fiscal no coincide con la asentada en tu Constancia de Situación Fiscal.",
         });
       }
+
+      const numFiscalNorm = normalizarTexto(numero_fiscal);
+      if (
+        !numFiscalNorm ||
+        (numFiscalNorm !== "SN" &&
+          numFiscalNorm !== "S N" &&
+          !textoNormalizado.includes(numFiscalNorm))
+      ) {
+        return responderFalloPaso(res, {
+          rfc: rfcLimpio,
+          nombreComercial,
+          paso: 1,
+          esRojo: false,
+          mensaje: `El número exterior (${numero_fiscal}) no coincide con el registrado en tu Constancia de Situación Fiscal.`,
+        });
+      }
+      // Cruce geográfico: coherencia Entidad <-> Municipio y coincidencia contra Constancia SAT
+      const geoFiscal = await obtenerDatosGeoFiscal(
+        req.body.id_entidad_federativa_fiscal,
+        id_alcaldia_fiscal,
+      );
+
+      if (
+        !validarCoherenciaEntidadMunicipio(
+          geoFiscal.entidad,
+          geoFiscal.alcaldia,
+        )
+      ) {
+        return responderFalloPaso(res, {
+          rfc: rfcLimpio,
+          nombreComercial,
+          paso: 1,
+          esRojo: false,
+          mensaje: `El municipio o alcaldía "${geoFiscal.alcaldia}" no pertenece a ${geoFiscal.entidad}.`,
+        });
+      }
+
+      const rangoCpFiscal = validarRangoCpPorEntidad(
+        cpFiscalLimpio,
+        geoFiscal.entidad
+      );
+      if (!rangoCpFiscal.valido) {
+        return responderFalloPaso(res, {
+          rfc: rfcLimpio,
+          nombreComercial,
+          paso: 1,
+          esRojo: false,
+          mensaje: rangoCpFiscal.mensaje,
+        });
+      }
+
+      
       // Cruce del Giro Comercial seleccionado contra "Actividades Económicas" de la Constancia SAT
       const nombreGiroSeleccionado = await obtenerNombreGiroPorId(id_giro);
       if (nombreGiroSeleccionado) {
-        const idxActividades = textoNormalizado.indexOf("ACTIVIDADES ECONOMICAS");
+        const idxActividades = textoNormalizado.indexOf(
+          "ACTIVIDADES ECONOMICAS",
+        );
         const textoActividades =
           idxActividades !== -1
             ? textoNormalizado.slice(idxActividades, idxActividades + 2000)
             : textoNormalizado;
 
         const stopWordsGiro = new Set([
-          "COMERCIO", "SERVICIOS", "POR", "MENOR", "MAYOR", "PARA",
-          "PRODUCTOS", "ARTICULOS", "EQUIPO", "OTROS", "GENERAL", "PRIVADA"
+          "COMERCIO",
+          "SERVICIOS",
+          "POR",
+          "MENOR",
+          "MAYOR",
+          "PARA",
+          "PRODUCTOS",
+          "ARTICULOS",
+          "EQUIPO",
+          "OTROS",
+          "GENERAL",
+          "PRIVADA",
         ]);
         const palabrasClaveGiro = normalizarTexto(nombreGiroSeleccionado)
           .split(" ")
@@ -609,7 +740,9 @@ export async function evaluarPasoMipyme(req, res) {
 
         if (
           palabrasClaveGiro.length > 0 &&
-          !palabrasClaveGiro.some((palabra) => textoActividades.includes(palabra))
+          !palabrasClaveGiro.some((palabra) =>
+            textoActividades.includes(palabra),
+          )
         ) {
           return responderFalloPaso(res, {
             rfc: rfcLimpio,
@@ -640,7 +773,7 @@ export async function evaluarPasoMipyme(req, res) {
       }
       const razonSocialExtraida = extraerNombreContribuyenteCsf(
         textoCrudo,
-        tipo_persona
+        tipo_persona,
       );
       return res.json({
         paso: 1,
@@ -662,6 +795,20 @@ export async function evaluarPasoMipyme(req, res) {
         lat,
         lon,
       } = req.body;
+
+      if (req.body.solo_denue === "true") {
+        const denue = await consultarDenueInegi({
+          nombreComercial,
+          cp: String(cp_operaciones || "").trim(),
+          lat,
+          lon,
+        });
+        return res.json({
+          solo_denue: true,
+          validado_denue: Boolean(denue.coincide),
+          establecimiento: denue.establecimiento || null,
+        });
+      }
       if (
         !cp_operaciones ||
         !calle_operaciones ||
@@ -670,7 +817,9 @@ export async function evaluarPasoMipyme(req, res) {
       ) {
         return res
           .status(400)
-          .json({ error: "Completa todos los campos del domicilio de operaciones." });
+          .json({
+            error: "Completa todos los campos del domicilio de operaciones.",
+          });
       }
       const cpLimpio = String(cp_operaciones).trim();
       if (!/^\d{5}$/.test(cpLimpio)) {
@@ -683,6 +832,8 @@ export async function evaluarPasoMipyme(req, res) {
             "El Código Postal de operaciones debe tener exactamente 5 dígitos.",
         });
       }
+
+      
       if (geolocalizado !== "true") {
         return res.status(400).json({
           error:
@@ -693,8 +844,11 @@ export async function evaluarPasoMipyme(req, res) {
       if (!docComprobante) {
         return res
           .status(400)
-          .json({ error: "Debes adjuntar tu Comprobante de Domicilio en PDF." });
+          .json({
+            error: "Debes adjuntar tu Comprobante de Domicilio en PDF.",
+          });
       }
+      
       const compLeido = await leerPdfMemoria(docComprobante);
       if (compLeido.textoNormalizado.length < 60 || compLeido.fueManipulado) {
         return responderFalloPaso(res, {
@@ -707,7 +861,7 @@ export async function evaluarPasoMipyme(req, res) {
         });
       }
       const tieneEmisorValido = EMISORES_COMPROBANTE.some((em) =>
-        compLeido.textoNormalizado.includes(em)
+        compLeido.textoNormalizado.includes(em),
       );
       if (!tieneEmisorValido) {
         return responderFalloPaso(res, {
@@ -735,6 +889,70 @@ export async function evaluarPasoMipyme(req, res) {
           mensaje: `El Comprobante de Domicilio debe coincidir tanto en la calle como en el Código Postal (${cpLimpio}) capturados.`,
         });
       }
+      // Cruce geográfico: coherencia Entidad <-> Municipio de operaciones
+      const geoOp = await obtenerDatosGeoOperaciones(
+        req.body.id_entidad_federativa_operaciones,
+        id_alcaldia_operaciones,
+      );
+
+      if (!validarCoherenciaEntidadMunicipio(geoOp.entidad, geoOp.alcaldia)) {
+        return responderFalloPaso(res, {
+          rfc: rfcLimpio,
+          nombreComercial,
+          paso: 2,
+          esRojo: false,
+          mensaje: `El municipio o alcaldía "${geoOp.alcaldia}" no pertenece a ${geoOp.entidad}.`,
+        });
+      }
+
+        const rangoCpOp = validarRangoCpPorEntidad(cpLimpio, geoOp.entidad);
+      if (!rangoCpOp.valido) {
+        return responderFalloPaso(res, {
+          rfc: rfcLimpio,
+          nombreComercial,
+          paso: 2,
+          esRojo: false,
+          mensaje: rangoCpOp.mensaje,
+        });
+      }
+
+      if (req.body.mismo_domicilio !== "true") {
+        const docCsf = files.doc_csf?.[0];
+        if (!docCsf) {
+          return responderFalloPaso(res, {
+            rfc: rfcLimpio,
+            nombreComercial,
+            paso: 2,
+            esRojo: false,
+            mensaje:
+              "No se recibió la Constancia de Situación Fiscal del Paso 1 para verificar la sucursal.",
+          });
+        }
+
+        const csfLeida = await leerPdfMemoria(docCsf);
+        const idxEstab = csfLeida.textoNormalizado.indexOf("ESTABLECIMIENTOS");
+        const textoEstab =
+          idxEstab !== -1
+            ? csfLeida.textoNormalizado.slice(idxEstab, idxEstab + 2000)
+            : "";
+
+        const coincideEnEstab =
+          textoEstab.includes(cpLimpio) &&
+          (palabrasCalle.length === 0 ||
+            palabrasCalle.every((w) => textoEstab.includes(w)));
+
+        if (!coincideEnEstab) {
+          return responderFalloPaso(res, {
+            rfc: rfcLimpio,
+            nombreComercial,
+            paso: 2,
+            esRojo: false,
+            mensaje:
+              "El domicilio de operaciones es distinto al fiscal y no aparece registrado en el apartado 'Establecimientos' de tu Constancia de Situación Fiscal.",
+          });
+        }
+      }
+
       const denue = await consultarDenueInegi({
         nombreComercial,
         cp: cpLimpio,
@@ -784,7 +1002,9 @@ export async function evaluarPasoMipyme(req, res) {
             "Esta CURP ya se encuentra asociada a otra empresa registrada en WorkGuard.",
         });
       }
-      const chequeoNegraCurp = await verificarListasNegras({ curp: curpLimpia });
+      const chequeoNegraCurp = await verificarListasNegras({
+        curp: curpLimpia,
+      });
       if (chequeoNegraCurp.enListaNegra) {
         return responderFalloPaso(res, {
           rfc: rfcLimpio,
@@ -829,7 +1049,7 @@ export async function evaluarPasoMipyme(req, res) {
       if (
         !curpPdf.textoNormalizado.includes(curpLimpia) ||
         !curpPdf.textoNormalizado.includes(
-          "CLAVE UNICA DE REGISTRO DE POBLACION"
+          "CLAVE UNICA DE REGISTRO DE POBLACION",
         )
       ) {
         return responderFalloPaso(res, {
@@ -858,7 +1078,7 @@ export async function evaluarPasoMipyme(req, res) {
         .split(" ")
         .filter((w) => w.length >= 3);
       const coincidenciasNombreCurp = palabrasNombre.filter((w) =>
-        curpPdf.textoNormalizado.includes(w)
+        curpPdf.textoNormalizado.includes(w),
       );
       if (
         palabrasNombre.length > 0 &&
@@ -878,7 +1098,7 @@ export async function evaluarPasoMipyme(req, res) {
       if (tipo_persona === "FISICA" && docCsf) {
         const csfLeida = await leerPdfMemoria(docCsf);
         const coincideEnCsf = palabrasNombre.filter((w) =>
-          csfLeida.textoNormalizado.includes(w)
+          csfLeida.textoNormalizado.includes(w),
         );
         if (coincideEnCsf.length < Math.min(2, palabrasNombre.length)) {
           return responderFalloPaso(res, {
@@ -936,7 +1156,7 @@ export async function evaluarPasoMipyme(req, res) {
           const csfLeida = await leerPdfMemoria(docCsf);
           const razonSat = extraerNombreContribuyenteCsf(
             csfLeida.textoCrudo,
-            "MORAL"
+            "MORAL",
           );
           const palabrasSociedad = razonSat
             .split(" ")
@@ -950,11 +1170,13 @@ export async function evaluarPasoMipyme(req, res) {
                   "VARIABLE",
                   "RESPONSABILIDAD",
                   "LIMITADA",
-                ].includes(w)
+                ].includes(w),
             );
           if (
             palabrasSociedad.length > 0 &&
-            !palabrasSociedad.some((w) => actaLeida.textoNormalizado.includes(w))
+            !palabrasSociedad.some((w) =>
+              actaLeida.textoNormalizado.includes(w),
+            )
           ) {
             return responderFalloPaso(res, {
               rfc: rfcLimpio,
@@ -1098,9 +1320,7 @@ export async function evaluarPasoMipyme(req, res) {
     }
   } catch (error) {
     console.error("Error al evaluar paso MiPyME:", error);
-    return res
-      .status(500)
-      .json({ error: "Error interno al validar el paso." });
+    return res.status(500).json({ error: "Error interno al validar el paso." });
   }
 }
 // =============================================================================
@@ -1140,7 +1360,9 @@ export async function registrarMipyme(req, res) {
     ) {
       return res
         .status(400)
-        .json({ error: "Faltan datos obligatorios para completar el registro." });
+        .json({
+          error: "Faltan datos obligatorios para completar el registro.",
+        });
     }
     const rfcLimpio = rfc.trim().toUpperCase();
     const curpLimpia = representante.curp.trim().toUpperCase();
@@ -1260,7 +1482,7 @@ export async function putMiPerfilMipyme(req, res) {
         "workguard_perfiles",
         ruta,
         req.file.buffer,
-        req.file.mimetype
+        req.file.mimetype,
       );
     }
     const enviarBool =
@@ -1320,12 +1542,12 @@ export async function postFotoEstablecimiento(req, res) {
       "establecimientos_mipyme",
       ruta,
       req.file.buffer,
-      req.file.mimetype
+      req.file.mimetype,
     );
     const fotoGuardada = await guardarFotoEstablecimiento(
       idMipyme,
       orden,
-      urlPublica
+      urlPublica,
     );
     return res.status(201).json({
       mensaje: `Fotografía ${orden} del establecimiento guardada.`,
@@ -1346,9 +1568,7 @@ export async function deleteFotoEstablecimiento(req, res) {
     return res.json({ mensaje: "Fotografía eliminada correctamente." });
   } catch (error) {
     console.error("Error al eliminar foto de establecimiento:", error);
-    return res
-      .status(500)
-      .json({ error: "Error al eliminar la fotografía." });
+    return res.status(500).json({ error: "Error al eliminar la fotografía." });
   }
 }
 // =============================================================================
@@ -1453,6 +1673,8 @@ export async function getEfosSatAdmin(req, res) {
     return res.json(resultado);
   } catch (error) {
     console.error("Error al consultar EFOS SAT:", error);
-    return res.status(500).json({ error: "Error al cargar la lista EFOS del SAT." });
+    return res
+      .status(500)
+      .json({ error: "Error al cargar la lista EFOS del SAT." });
   }
 }

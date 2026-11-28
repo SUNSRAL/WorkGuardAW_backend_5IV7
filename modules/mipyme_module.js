@@ -722,3 +722,58 @@ export async function listarEfosSatAdmin({ busqueda = "", limite = 15 } = {}) {
   };
 }
 
+// Obtiene el nombre de la entidad federativa y alcaldía/municipio fiscal
+export async function obtenerDatosGeoFiscal(idEntidad, idAlcaldia) {
+  const [entRes, alcRes] = await Promise.all([
+    idEntidad
+      ? supabase
+          .from("catalogo_entidad_federativa_fiscal")
+          .select("opcion_entidad_federativa")
+          .eq("id_entidad_federativa_fiscal", Number(idEntidad))
+          .maybeSingle()
+      : Promise.resolve({ data: null, error: null }),
+    idAlcaldia
+      ? supabase
+          .from("catalogo_alcaldia_fiscal")
+          .select("opcion_alcaldia")
+          .eq("id_alcaldia_fiscal", Number(idAlcaldia))
+          .maybeSingle()
+      : Promise.resolve({ data: null, error: null }),
+  ]);
+
+  if (entRes.error) throw entRes.error;
+  if (alcRes.error) throw alcRes.error;
+
+  return {
+    entidad: entRes.data?.opcion_entidad_federativa || "",
+    alcaldia: alcRes.data?.opcion_alcaldia || "",
+  };
+}
+
+// Obtiene el nombre de la entidad federativa y alcaldía/municipio de operaciones
+export async function obtenerDatosGeoOperaciones(idEntidad, idAlcaldia) {
+  const [entRes, alcRes] = await Promise.all([
+    idEntidad
+      ? supabase
+          .from("catalogo_entidad_operaciones")
+          .select("opcion_entidad_federativa")
+          .eq("id_entidad_federativa_operaciones", Number(idEntidad))
+          .maybeSingle()
+      : Promise.resolve({ data: null, error: null }),
+    idAlcaldia
+      ? supabase
+          .from("catalogo_alcaldia_operaciones")
+          .select("opcion_alcaldia")
+          .eq("id_alcaldia_operaciones", Number(idAlcaldia))
+          .maybeSingle()
+      : Promise.resolve({ data: null, error: null }),
+  ]);
+
+  if (entRes.error) throw entRes.error;
+  if (alcRes.error) throw alcRes.error;
+
+  return {
+    entidad: entRes.data?.opcion_entidad_federativa || "",
+    alcaldia: alcRes.data?.opcion_alcaldia || "",
+  };
+}
